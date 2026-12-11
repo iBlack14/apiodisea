@@ -1,0 +1,7 @@
+project_id = "odiseacloud-api"
+
+[functions.api]
+verify_jwt = false
+
+[functions.billing-cron]
+verify_jwt = false

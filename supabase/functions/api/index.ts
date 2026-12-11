@@ -1,0 +1,136 @@
+import { Hono } from "jsr:@hono/hono@^4.6.0";
+import { createClient, type SupabaseClient, type User } from "jsr:@supabase/supabase-js@^2.49.0";
+
+type Role = "CLIENT" | "ADMIN" | "OWNER";
+type Env = { Variables: { db: SupabaseClient; user: User; profile: Record<string, unknown> } };
+const app = new Hono<Env>().basePath("/v1");
+const url = Deno.env.get("SUPABASE_URL")!;
+const anon = Deno.env.get("SUPABASE_ANON_KEY")!;
+const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
+if (!url || !anon || !serviceKey) throw new Error("Faltan variables de entorno de Supabase");
+const admin = createClient(url, serviceKey, { auth: { persistSession: false, autoRefreshToken: false } });
+
+class ApiError extends Error { constructor(public status: number, public kind: string, message: string) { super(message); } }
+const fail = (status: number, kind: string, message: string): never => { throw new ApiError(status, kind, message); };
+app.onError((error, c) => {
+  if (error instanceof ApiError) {
+    if (error.status === 429) c.header("Retry-After", "60");
+    return c.json({ message: error.message, error: error.kind, statusCode: error.status }, error.status as 400);
+  }
+  console.error("api_error", error);
+  return c.json({ message: "Ocurrió un error interno.", error: "InternalServerError", statusCode: 500 }, 500);
+});
+app.notFound((c) => c.json({ message: "Ruta no encontrada.", error: "NotFound", statusCode: 404 }, 404));
+app.use("*", async (c, next) => {
+  c.header("Cache-Control", "no-store");
+  c.header("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  c.header("X-Content-Type-Options", "nosniff");
+  await next();
+  if (c.res.headers.get("content-type")?.includes("application/json")) {
+    const payload = await c.res.clone().json().catch(() => undefined);
+    if (payload !== undefined) {
+      const headers = new Headers(c.res.headers); headers.delete("content-length");
+      c.res = new Response(JSON.stringify(toCamel(payload)), { status: c.res.status, headers });
+    }
+  }
+});
+function toCamel(value: any): any {
+  if (Array.isArray(value)) return value.map(toCamel);
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, child]) => [key.replace(/_([a-z])/g, (_, c) => c.toUpperCase()), toCamel(child)]));
+  return value;
+}
+app.use("/auth/*", async (c, next) => {
+  const token = c.req.header("Authorization")?.match(/^Bearer\s+(.+)$/i)?.[1];
+  if (!token) fail(401, "Unauthorized", "Se requiere un token Bearer válido.");
+  const db = createClient(url, anon, { global: { headers: { Authorization: `Bearer ${token}` } }, auth: { persistSession: false } });
+  const { data: { user }, error } = await db.auth.getUser(token);
+  if (error || !user) fail(401, "Unauthorized", "La sesión no es válida o ha expirado.");
+  const { data: profile, error: pError } = await db.from("profiles").select("*").eq("id", user.id).single();
+  if (pError || !profile) fail(403, "Forbidden", "No se encontró el perfil del usuario.");
+  c.set("db", db); c.set("user", user); c.set("profile", profile);
+  await next();
+});
+app.use("/client/*", async (c, next) => { await auth(c); await next(); });
+app.use("/billing/*", async (c, next) => { if (c.req.path.includes("/invoices/")) await auth(c); await next(); });
+app.use("/tickets/*", async (c, next) => { await auth(c); await next(); });
+app.use("/notifications/*", async (c, next) => { await auth(c); await next(); });
+app.use("/admin/*", async (c, next) => { await auth(c); const role = c.get("profile").role as Role; if (!["ADMIN", "OWNER"].includes(role)) fail(403, "Forbidden", "No tienes permisos para acceder a esta función."); await next(); });
+async function auth(c: any) {
+  if (c.get("user")) return;
+  const token = c.req.header("Authorization")?.match(/^Bearer\s+(.+)$/i)?.[1];
+  if (!token) fail(401, "Unauthorized", "Se requiere autenticación.");
+  const db = createClient(url, anon, { global: { headers: { Authorization: `Bearer ${token}` } }, auth: { persistSession: false } });
+  const { data: { user }, error } = await db.auth.getUser(token);
+  if (error || !user) fail(401, "Unauthorized", "La sesión no es válida o ha expirado.");
+  const { data: profile } = await db.from("profiles").select("*").eq("id", user.id).single();
+  if (!profile) fail(403, "Forbidden", "No se encontró el perfil del usuario.");
+  c.set("db", db); c.set("user", user); c.set("profile", profile);
+}
+function body(c: any) { return c.req.json().catch(() => fail(400, "BadRequest", "El cuerpo JSON no es válido.")); }
+function result<T>(data: T, error: unknown, message = "No se pudo completar la operación."): T {
+  if (error) { console.error("supabase_error", error); fail(500, "DatabaseError", message); } return data;
+}
+async function idem(c: any, operation: string, fn: () => Promise<unknown>) {
+  const key = c.req.header("Idempotency-Key");
+  if (!key || key.length > 200) fail(400, "BadRequest", "Se requiere Idempotency-Key (máximo 200 caracteres).");
+  const uid = c.get("user")?.id ?? "anonymous";
+  const { data: old } = await admin.from("idempotency_keys").select("response,status_code").eq("user_id", uid).eq("key", key).eq("operation", operation).maybeSingle();
+  if (old) return { cached: old.response, statusCode: old.status_code };
+  const response = await fn();
+  const { error } = await admin.from("idempotency_keys").insert({ user_id: uid, key, operation, response, status_code: 200 });
+  if (error) fail(409, "Conflict", "La clave de idempotencia ya está en uso.");
+  return { cached: response, statusCode: 200 };
+}
+function sendIdem(c: any, value: any) { return c.json(value.cached, value.statusCode); }
+
+// Authentication: Supabase Auth owns password, refresh-token and email flows.
+app.post("/auth/register", async (c) => {
+  const b = await body(c); if (!b.fullName || !b.email || !b.password || (b.ruc && !/^\d{11}$/.test(b.ruc))) fail(422, "ValidationError", "Verifica nombre, correo, contraseña y RUC (11 dígitos).");
+  const { data, error } = await admin.auth.admin.createUser({ email: b.email, password: b.password, email_confirm: false, user_metadata: { full_name: b.fullName, phone: b.phone ?? null, company_name: b.companyName ?? null, ruc: b.ruc ?? null, role: "CLIENT" } });
+  if (error || !data.user) fail(400, "RegistrationError", "No se pudo registrar el usuario.");
+  return c.json({ id: data.user.id, email: data.user.email, emailVerificationRequired: true }, 201);
+});
+app.post("/auth/login", async (c) => { const b = await body(c); const { data, error } = await admin.auth.signInWithPassword({ email: b.email, password: b.password }); if (error || !data.user) fail(401, "Unauthorized", "Correo o contraseña incorrectos."); const { data: p } = await admin.from("profiles").select("id,full_name,email,role,phone,company_name,ruc,email_verified,mfa_enabled,status").eq("id", data.user.id).single(); const u = p ?? { id: data.user.id, email: data.user.email, role: "CLIENT" }; return c.json({ accessToken: data.session?.access_token, refreshToken: data.session?.refresh_token, mfaRequired: false, mfaChallengeToken: null, emailVerificationRequired: !data.user.email_confirmed_at, user: u }); });
+app.post("/auth/refresh", async (c) => { const b = await body(c); const { data, error } = await admin.auth.refreshSession({ refresh_token: b.refreshToken }); if (error || !data.session) fail(401, "Unauthorized", "El token de actualización no es válido."); return c.json({ accessToken: data.session.access_token, refreshToken: data.session.refresh_token }); });
+app.post("/auth/forgot-password", async (c) => { const b = await body(c); await admin.auth.resetPasswordForEmail(b.email); return c.json({ message: "Si el correo está registrado, recibirás instrucciones." }); });
+app.post("/auth/reset-password", async (c) => { const b = await body(c); const { data, error } = await admin.auth.verifyOtp({ email: b.email, token: b.code, type: "recovery" }); if (error || !data.user) fail(400, "ValidationError", "El código de recuperación no es válido."); const { error: updateError } = await admin.auth.admin.updateUserById(data.user.id, { password: b.newPassword }); if (updateError) fail(400, "ValidationError", "No se pudo actualizar la contraseña."); return c.json({ message: "Contraseña actualizada." }); });
+app.post("/auth/verify-email/resend", async (c) => { const b = await body(c); await admin.auth.resend({ type: "signup", email: b.email }); return c.json({ message: "Si corresponde, enviaremos un nuevo correo de verificación." }); });
+app.post("/auth/logout", async (c) => { await auth(c); await c.get("db").auth.signOut(); return c.json({ message: "Sesión cerrada." }); });
+app.post("/auth/logout-all", async (c) => { await auth(c); await c.get("db").auth.signOut({ scope: "global" }); return c.json({ message: "Todas las sesiones fueron cerradas." }); });
+app.get("/auth/me", async (c) => { await auth(c); const p = c.get("profile"); return c.json({ id: p.id, fullName: p.full_name, email: p.email, role: p.role, phone: p.phone, companyName: p.company_name, ruc: p.ruc, billingAddress: p.billing_address, emailVerified: p.email_verified, mfaEnabled: p.mfa_enabled, status: p.status, permissions: p.role === "CLIENT" ? ["client"] : ["client", "admin"] }); });
+app.patch("/auth/profile", async (c) => { await auth(c); const b = await body(c); if ("role" in b) fail(403, "Forbidden", "No está permitido cambiar el rol del perfil."); if (b.ruc && !/^\d{11}$/.test(b.ruc)) fail(422, "ValidationError", "El RUC debe tener 11 dígitos."); const patch: Record<string, unknown> = {}; for (const [k, col] of Object.entries({ fullName: "full_name", phone: "phone", companyName: "company_name", ruc: "ruc", billingAddress: "billing_address" })) if (k in b) patch[col] = b[k]; const { data, error } = await c.get("db").from("profiles").update(patch).eq("id", c.get("user").id).select("*").single(); return c.json(result(data, error)); });
+app.post("/auth/change-password", async (c) => { await auth(c); const b = await body(c); const { error: verifyError } = await admin.auth.signInWithPassword({ email: c.get("user").email!, password: b.currentPassword }); if (verifyError) fail(401, "Unauthorized", "La contraseña actual es incorrecta."); const { error } = await admin.auth.admin.updateUserById(c.get("user").id, { password: b.newPassword }); if (error) fail(422, "ValidationError", "No se pudo cambiar la contraseña."); return c.json({ message: "Contraseña actualizada." }); });
+app.get("/auth/notification-preferences", async (c) => { await auth(c); const { data, error } = await c.get("db").from("notification_preferences").select("*").eq("user_id", c.get("user").id).maybeSingle(); return c.json(result(data ?? {}, error)); });
+app.put("/auth/notification-preferences", async (c) => { await auth(c); const b = await body(c); const { data, error } = await c.get("db").from("notification_preferences").upsert({ user_id: c.get("user").id, ...b }).select("*").single(); return c.json(result(data, error)); });
+app.get("/auth/sessions", async () => fail(501, "NotImplemented", "La consulta de sesiones requiere un proveedor de sesiones configurado."));
+app.delete("/auth/sessions/:sessionId", async () => fail(501, "NotImplemented", "La revocación individual de sesiones no está disponible con el proveedor actual."));
+app.post("/auth/mfa/verify", async () => fail(501, "NotImplemented", "Configura MFA TOTP en Supabase Auth para habilitar este flujo."));
+
+// Direct JSON arrays are returned for collection endpoints. Supabase RLS scopes client rows.
+app.get("/catalog/products", async (c) => { let q = admin.from("products").select("*").eq("active", true); if (c.req.query("category")) q = q.eq("category", c.req.query("category")); if (c.req.query("search")) q = q.ilike("name", `%${c.req.query("search")}%`); const { data, error } = await q; return c.json(result(data ?? [], error)); });
+app.get("/domains/availability", async (c) => { const domain = c.req.query("domain"); if (!domain) fail(400, "BadRequest", "Indica el dominio que deseas consultar."); return c.json({ domain, available: null, checkedWithRegistrar: false, currency: "PEN", message: "No hay un registrador configurado para consultar disponibilidad." }); });
+app.get("/billing/payment-methods", async (c) => { const { data, error } = await admin.from("payment_methods").select("code,display_name,account_holder,destination_number,cci,bank_name,instructions,manual_verification,enabled").eq("enabled", true); return c.json(result(data ?? [], error)); });
+app.get("/client/dashboard", async (c) => { await auth(c); const uid = c.get("user").id; const db = c.get("db"); const [services, domains, invoices, tickets, notifications, payments] = await Promise.all([db.from("services").select("id,status,product:products(category)").eq("user_id", uid), db.from("domains").select("id,status,next_due_date").eq("user_id", uid), db.from("invoices").select("id,total,balance_due,status,due_date").eq("user_id", uid).in("status", ["PENDING", "IN_REVIEW", "PARTIAL", "OVERDUE"]), db.from("tickets").select("id", { count: "exact", head: true }).eq("user_id", uid).in("status", ["OPEN", "IN_PROGRESS"]), db.from("notifications").select("id", { count: "exact", head: true }).eq("user_id", uid).eq("read", false), db.from("payments").select("id,amount,status,created_at").eq("user_id", uid).eq("status", "PAID").order("created_at", { ascending: false }).limit(5)]); const s = services.data ?? []; const d = domains.data ?? []; const i = invoices.data ?? []; return c.json({ activeServicesCount: s.filter(x => x.status === "ACTIVE").length, totalServicesCount: s.length, domainsCount: d.length, activeHostingCount: s.filter(x => (x.product as any)?.category === "hosting" && x.status === "ACTIVE").length, pendingInvoicesCount: i.length, pendingInvoicesTotal: i.reduce((a, x) => a + Number(x.balance_due ?? 0), 0), currency: "PEN", openTicketsCount: tickets.count ?? 0, unreadNotificationsCount: notifications.count ?? 0, upcomingRenewals: [...s, ...d].filter(x => x.next_due_date).slice(0, 5), recentPayments: payments.data ?? [] }); });
+function listRoute(path: string, table: string, owner: string | null = "user_id", opts: { select?: string; search?: string; status?: string } = {}) { app.get(path, async (c) => { await auth(c); let q = c.get("db").from(table).select(opts.select ?? "*"); if (owner) q = q.eq(owner, c.get("user").id); if (opts.status && c.req.query("status")) q = q.eq(opts.status, c.req.query("status")); if (opts.search && c.req.query("search")) q = q.ilike(opts.search, `%${c.req.query("search")}%`); const { data, error } = await q; return c.json(result(data ?? [], error)); }); }
+listRoute("/client/services", "services", "user_id", { status: "status" }); listRoute("/client/domains", "domains", "user_id", { search: "domain_name" }); listRoute("/client/invoices", "invoices", "user_id", { status: "status" }); listRoute("/client/payments", "payments"); listRoute("/client/tickets", "tickets", "user_id", { status: "status" }); listRoute("/notifications", "notifications"); listRoute("/admin/renewals", "renewals", null, { status: "status" }); listRoute("/admin/payments", "payments", null, { status: "status" }); listRoute("/admin/invoices", "invoices", null, { status: "status" }); listRoute("/admin/tickets", "tickets", null, { status: "status" });
+function getRoute(path: string, table: string) { app.get(path, async (c) => { await auth(c); const { data, error } = await c.get("db").from(table).select("*").eq("id", c.req.param("id")).maybeSingle(); if (!data) fail(404, "NotFound", "No se encontró el registro solicitado."); return c.json(result(data, error)); }); }
+getRoute("/client/services/:id", "services"); getRoute("/client/domains/:id", "domains"); getRoute("/client/invoices/:id", "invoices"); getRoute("/tickets/:id", "tickets");
+app.post("/client/tickets", async (c) => { await auth(c); const b = await body(c); if (!b.subject || !b.message) fail(422, "ValidationError", "El asunto y el mensaje son obligatorios."); const db = c.get("db"); const { data: ticket, error } = await db.from("tickets").insert({ user_id: c.get("user").id, subject: b.subject, category: b.category ?? null, priority: b.priority ?? "MEDIUM" }).select("*").single(); if (error) fail(422, "TicketError", "No se pudo crear el ticket."); const { data: msg, error: msgError } = await db.from("ticket_messages").insert({ ticket_id: ticket.id, user_id: c.get("user").id, message: b.message }).select("*").single(); if (msgError) fail(500, "TicketError", "El ticket se creó, pero no se pudo guardar el mensaje."); return c.json({ ...ticket, messages: [msg] }, 201); });
+app.post("/tickets/:id/messages", async (c) => { await auth(c); const b = await body(c); if (!b.message?.trim()) fail(422, "ValidationError", "El mensaje no puede estar vacío."); const { data, error } = await c.get("db").from("ticket_messages").insert({ ticket_id: c.req.param("id"), user_id: c.get("user").id, message: b.message }).select("*").single(); if (error) fail(404, "NotFound", "No se encontró el ticket o no tienes acceso."); await c.get("db").from("tickets").update({ status: "OPEN", updated_at: new Date().toISOString() }).eq("id", c.req.param("id")).eq("user_id", c.get("user").id).eq("status", "CLOSED"); return c.json(data, 201); });
+app.post("/tickets/:id/close", async (c) => { await auth(c); const { data, error } = await c.get("db").from("tickets").update({ status: "CLOSED", updated_at: new Date().toISOString() }).eq("id", c.req.param("id")).select("*").maybeSingle(); if (error || !data) fail(404, "NotFound", "No se encontró el ticket o no tienes acceso."); return c.json(data); });
+app.post("/tickets/:id/reopen", async (c) => { await auth(c); const { data, error } = await c.get("db").from("tickets").update({ status: "OPEN", updated_at: new Date().toISOString() }).eq("id", c.req.param("id")).select("*").maybeSingle(); if (error || !data) fail(404, "NotFound", "No se encontró el ticket o no tienes acceso."); return c.json(data); });
+app.post("/notifications/:id/read", async (c) => { await auth(c); const { data, error } = await c.get("db").from("notifications").update({ read: true }).eq("id", c.req.param("id")).select("*").maybeSingle(); if (error || !data) fail(404, "NotFound", "No se encontró la notificación."); return c.json(data); });
+app.post("/notifications/read-all", async (c) => { await auth(c); const { error } = await c.get("db").from("notifications").update({ read: true }).eq("user_id", c.get("user").id).eq("read", false); if (error) fail(500, "DatabaseError", "No se pudieron actualizar las notificaciones."); return c.json({ message: "Notificaciones marcadas como leídas." }); });
+app.post("/client/orders", async (c) => { await auth(c); const b = await body(c); return sendIdem(c, await idem(c, "client.orders", async () => { const { data, error } = await c.get("db").rpc("create_order", { p_items: b.items, p_billing_ruc: b.billingRuc ?? null, p_billing_company: b.billingCompany ?? null, p_notes: b.notes ?? null }); if (error) fail(422, "OrderError", "No se pudo generar la orden y factura."); return data; })); });
+app.post("/client/services/:id/renew", async (c) => { await auth(c); return sendIdem(c, await idem(c, "client.service.renew", async () => { const { data, error } = await c.get("db").rpc("renew_service", { p_service_id: c.req.param("id") }); if (error) fail(422, "RenewalError", "No se pudo solicitar la renovación."); return data; })); });
+app.get("/client/invoices/:id/pdf", async (c) => { await auth(c); const { data, error } = await c.get("db").from("invoices").select("id").eq("id", c.req.param("id")).single(); if (error || !data) fail(404, "NotFound", "No se encontró la factura."); fail(501, "NotImplemented", "La generación PDF requiere habilitar el generador de documentos."); });
+app.post("/client/invoices/:id/manual-payment", async (c) => { await auth(c); const form = await c.req.formData(); const file = form.get("voucher"); if (!(file instanceof File) || file.size > 10 * 1024 * 1024 || !["image/jpeg", "image/png", "image/webp"].includes(file.type)) fail(422, "ValidationError", "Adjunta un comprobante JPG, PNG o WEBP de hasta 10 MB."); return sendIdem(c, await idem(c, "client.manual-payment", async () => { const uid = c.get("user").id; const path = `${uid}/${crypto.randomUUID()}-${file.name.replace(/[^a-zA-Z0-9._-]/g, "_")}`; const { error: upError } = await admin.storage.from("vouchers").upload(path, file, { contentType: file.type, upsert: false }); if (upError) fail(500, "StorageError", "No se pudo guardar el comprobante."); const { data, error } = await c.get("db").rpc("submit_manual_payment", { p_invoice_id: c.req.param("id"), p_method_code: form.get("methodCode"), p_amount: Number(form.get("amount")), p_operation_reference: form.get("operationReference"), p_notes: form.get("notes"), p_voucher_path: path }); if (error) fail(422, "PaymentError", "No se pudo registrar el pago para revisión."); return data; })); });
+app.get("/admin/providers", async (c) => { await auth(c); const { data, error } = await admin.from("providers").select("id,code,display_name,enabled,config"); return c.json(result((data ?? []).map((p: any) => ({ ...p, config: Object.fromEntries(Object.entries(p.config ?? {}).map(([k, v]) => [k, typeof v === "string" && /key|secret|token|password/i.test(k) ? `••••${v.slice(-4)}` : v])) })), error)); });
+app.get("/admin/settings", async (c) => { await auth(c); const { data, error } = await admin.from("settings").select("*"); return c.json(result(data ?? [], error)); });
+app.get("/admin/audit-logs", async (c) => { await auth(c); const { data, error } = await admin.from("audit_logs").select("*").order("created_at", { ascending: false }).limit(200); return c.json(result(data ?? [], error)); });
+app.get("/admin/dashboard", async (c) => { await auth(c); const { data, error } = await admin.rpc("admin_dashboard"); if (error) fail(500, "DatabaseError", "No se pudo cargar el panel administrativo."); return c.json(data); });
+app.post("/admin/payments/:id/review", async (c) => { await auth(c); const b = await body(c); return sendIdem(c, await idem(c, "admin.payment.review", async () => { const { data, error } = await admin.rpc("review_manual_payment", { p_payment_id: c.req.param("id"), p_approved: !!b.approved, p_reason: b.reason ?? null, p_verified_amount: b.verifiedAmount ?? null, p_actor_id: c.get("user").id }); if (error) fail(422, "PaymentReviewError", "No se pudo revisar el pago."); return data; })); });
+
+// Remaining mutations require their corresponding transactional RPC/provider integration.
+app.all("*", (c) => fail(501, "NotImplemented", "Esta operación requiere configurar su integración transaccional antes de habilitarse."));
+Deno.serve(app.fetch);
