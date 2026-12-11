@@ -39,6 +39,14 @@ function toCamel(value: any): any {
   if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, child]) => [key.replace(/_([a-z])/g, (_, c) => c.toUpperCase()), toCamel(child)]));
   return value;
 }
+function billingAddressValue(value: unknown): string | null {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "string") return value;
+  return JSON.stringify(value);
+}
+function profileUserDto(p: any) {
+  return { id: p.id, fullName: p.full_name ?? "", email: p.email ?? "", role: p.role ?? "CLIENT", phone: p.phone ?? null, companyName: p.company_name ?? null, ruc: p.ruc ?? null, billingAddress: billingAddressValue(p.billing_address), emailVerified: p.email_verified ?? false, mfaEnabled: p.mfa_enabled ?? false, status: p.status || "ACTIVE", permissions: p.role === "CLIENT" ? ["client"] : ["client", "admin"] };
+}
 const publicAuthPaths = new Set(["/auth/register", "/auth/login", "/auth/refresh", "/auth/forgot-password", "/auth/reset-password", "/auth/verify-email/resend", "/auth/mfa/verify"]);
 app.use("/auth/*", async (c, next) => {
   const routePath = c.req.path.replace(/^\/v1/, "");
@@ -100,8 +108,8 @@ app.post("/auth/reset-password", async (c) => { const b = await body(c); const {
 app.post("/auth/verify-email/resend", async (c) => { const b = await body(c); await admin.auth.resend({ type: "signup", email: b.email }); return c.json({ message: "Si corresponde, enviaremos un nuevo correo de verificación." }); });
 app.post("/auth/logout", async (c) => { await auth(c); await c.get("db").auth.signOut(); return c.json({ message: "Sesión cerrada." }); });
 app.post("/auth/logout-all", async (c) => { await auth(c); await c.get("db").auth.signOut({ scope: "global" }); return c.json({ message: "Todas las sesiones fueron cerradas." }); });
-app.get("/auth/me", async (c) => { await auth(c); const p = c.get("profile"); return c.json({ id: p.id, fullName: p.full_name, email: p.email, role: p.role, phone: p.phone, companyName: p.company_name, ruc: p.ruc, billingAddress: p.billing_address, emailVerified: p.email_verified, mfaEnabled: p.mfa_enabled, status: p.status, permissions: p.role === "CLIENT" ? ["client"] : ["client", "admin"] }); });
-app.patch("/auth/profile", async (c) => { await auth(c); const b = await body(c); if ("role" in b) fail(403, "Forbidden", "No está permitido cambiar el rol del perfil."); if (b.ruc && !/^\d{11}$/.test(b.ruc)) fail(422, "ValidationError", "El RUC debe tener 11 dígitos."); const patch: Record<string, unknown> = {}; for (const [k, col] of Object.entries({ fullName: "full_name", phone: "phone", companyName: "company_name", ruc: "ruc", billingAddress: "billing_address" })) if (k in b) patch[col] = b[k]; const { data, error } = await c.get("db").from("profiles").update(patch).eq("id", c.get("user").id).select("*").single(); return c.json(result(data, error)); });
+app.get("/auth/me", async (c) => { await auth(c); return c.json(profileUserDto(c.get("profile"))); });
+app.patch("/auth/profile", async (c) => { await auth(c); const b = await body(c); if ("role" in b) fail(403, "Forbidden", "No está permitido cambiar el rol del perfil."); if (b.ruc && !/^\d{11}$/.test(b.ruc)) fail(422, "ValidationError", "El RUC debe tener 11 dígitos."); const patch: Record<string, unknown> = {}; for (const [k, col] of Object.entries({ fullName: "full_name", phone: "phone", companyName: "company_name", ruc: "ruc" })) if (k in b) patch[col] = b[k]; if ("billingAddress" in b) patch.billing_address = billingAddressValue(b.billingAddress); const { data, error } = await c.get("db").from("profiles").update(patch).eq("id", c.get("user").id).select("*").single(); if (error) fail(422, "ProfileError", "No se pudo actualizar el perfil."); return c.json(profileUserDto(data)); });
 app.post("/auth/change-password", async (c) => { await auth(c); const b = await body(c); const { error: verifyError } = await admin.auth.signInWithPassword({ email: c.get("user").email!, password: b.currentPassword }); if (verifyError) fail(401, "Unauthorized", "La contraseña actual es incorrecta."); const { error } = await admin.auth.admin.updateUserById(c.get("user").id, { password: b.newPassword }); if (error) fail(422, "ValidationError", "No se pudo cambiar la contraseña."); return c.json({ message: "Contraseña actualizada." }); });
 app.get("/auth/notification-preferences", async (c) => { await auth(c); const { data, error } = await c.get("db").from("notification_preferences").select("*").eq("user_id", c.get("user").id).maybeSingle(); return c.json(result(data ?? {}, error)); });
 app.put("/auth/notification-preferences", async (c) => { await auth(c); const b = await body(c); const { data, error } = await c.get("db").from("notification_preferences").upsert({ user_id: c.get("user").id, ...b }).select("*").single(); return c.json(result(data, error)); });
@@ -194,6 +202,79 @@ app.get("/admin/settings", async (c) => { await auth(c); const { data, error } =
 app.get("/admin/audit-logs", async (c) => { await auth(c); const { data, error } = await admin.from("audit_logs").select("*").order("created_at", { ascending: false }).limit(200); return c.json(result(data ?? [], error)); });
 app.get("/admin/dashboard", async (c) => { await auth(c); const { data, error } = await admin.rpc("admin_dashboard"); if (error) fail(500, "DatabaseError", "No se pudo cargar el panel administrativo."); return c.json(data); });
 app.post("/admin/payments/:id/review", async (c) => { await auth(c); const b = await body(c); return sendIdem(c, await idem(c, "admin.payment.review", async () => { const { data, error } = await admin.rpc("review_manual_payment", { p_payment_id: c.req.param("id"), p_approved: !!b.approved, p_reason: b.reason ?? null, p_verified_amount: b.verifiedAmount ?? null, p_actor_id: c.get("user").id }); if (error) fail(422, "PaymentReviewError", "No se pudo revisar el pago."); return data; })); });
+
+async function customerSummary(profile: any) {
+  const [services, invoices] = await Promise.all([
+    admin.from("services").select("id").eq("user_id", profile.id),
+    admin.from("invoices").select("balance_due,status").eq("user_id", profile.id).in("status", ["PENDING", "IN_REVIEW", "PARTIAL", "OVERDUE"]),
+  ]);
+  if (services.error || invoices.error) fail(500, "DatabaseError", "No se pudo calcular el resumen del cliente.");
+  return {
+    id: profile.id,
+    fullName: profile.full_name ?? "",
+    email: profile.email ?? "",
+    phone: profile.phone ?? null,
+    companyName: profile.company_name ?? null,
+    ruc: profile.ruc ?? null,
+    billingAddress: billingAddressValue(profile.billing_address),
+    status: profile.status || "ACTIVE",
+    servicesCount: (services.data ?? []).length,
+    pendingBalance: (invoices.data ?? []).reduce((sum: number, invoice: any) => sum + Number(invoice.balance_due ?? 0), 0),
+    currency: "PEN",
+    discountPercent: Number(profile.discount_percent ?? 0),
+    createdAt: profile.created_at ?? null,
+  };
+}
+
+async function requireCustomer(id: string) {
+  const { data, error } = await admin.from("profiles").select("*").eq("id", id).eq("role", "CLIENT").maybeSingle();
+  if (error) fail(500, "DatabaseError", "No se pudo consultar el cliente.");
+  if (!data) fail(404, "NotFound", "No se encontró el cliente.");
+  return data;
+}
+
+app.get("/admin/customers", async (c) => {
+  await auth(c);
+  let q = admin.from("profiles").select("*").eq("role", "CLIENT").order("created_at", { ascending: false });
+  if (c.req.query("status")) q = q.eq("status", c.req.query("status"));
+  const { data, error } = await q;
+  if (error) fail(500, "DatabaseError", "No se pudieron cargar los clientes.");
+  const search = c.req.query("search")?.trim().toLowerCase();
+  const rows = search ? (data ?? []).filter((p: any) => [p.full_name, p.email, p.company_name, p.ruc].some((v) => String(v ?? "").toLowerCase().includes(search))) : (data ?? []);
+  return c.json(await Promise.all(rows.map(customerSummary)));
+});
+
+app.post("/admin/customers", async (c) => {
+  await auth(c); const b = await body(c);
+  if (typeof b.fullName !== "string" || !b.fullName.trim() || typeof b.email !== "string" || !b.email.trim() || typeof b.password !== "string" || b.password.length < 8) fail(422, "ValidationError", "fullName, email y una contraseña de al menos 8 caracteres son obligatorios.");
+  if (b.ruc && !/^\d{11}$/.test(b.ruc)) fail(422, "ValidationError", "El RUC debe tener 11 dígitos.");
+  const { data: created, error: authError } = await admin.auth.admin.createUser({ email: b.email.trim().toLowerCase(), password: b.password, email_confirm: true, user_metadata: { full_name: b.fullName.trim(), phone: b.phone ?? null, company_name: b.companyName ?? null, ruc: b.ruc ?? null } });
+  if (authError || !created.user) fail(409, "CustomerError", "No se pudo crear el cliente; verifica si el correo ya está registrado.");
+  const profilePatch = { full_name: b.fullName.trim(), email: created.user.email, phone: b.phone ?? null, company_name: b.companyName ?? null, ruc: b.ruc ?? null, billing_address: "billingAddress" in b ? billingAddressValue(b.billingAddress) : null, status: b.status === "SUSPENDED" ? "SUSPENDED" : "ACTIVE", discount_percent: Number(b.discountPercent ?? 0) };
+  if (profilePatch.discount_percent < 0 || profilePatch.discount_percent > 100) fail(422, "ValidationError", "discountPercent debe estar entre 0 y 100.");
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const { data: profile, error: profileError } = await admin.from("profiles").update(profilePatch).eq("id", created.user.id).select("*").single();
+  if (profileError || !profile) { await admin.auth.admin.deleteUser(created.user.id); fail(500, "CustomerError", "No se pudo crear el perfil del cliente."); }
+  return c.json(await customerSummary(profile), 201);
+});
+
+app.put("/admin/customers/:id", async (c) => {
+  await auth(c); const profile = await requireCustomer(c.req.param("id")); const b = await body(c); const patch: Record<string, unknown> = {};
+  for (const [key, column] of Object.entries({ fullName: "full_name", phone: "phone", companyName: "company_name", ruc: "ruc" })) if (key in b) patch[column] = b[key];
+  if ("billingAddress" in b) patch.billing_address = billingAddressValue(b.billingAddress);
+  if ("status" in b && b.status !== null) { if (!["ACTIVE", "SUSPENDED"].includes(b.status)) fail(422, "ValidationError", "El estado del cliente no es válido."); patch.status = b.status; }
+  if ("discountPercent" in b) { const value = Number(b.discountPercent); if (!Number.isFinite(value) || value < 0 || value > 100) fail(422, "ValidationError", "discountPercent debe estar entre 0 y 100."); patch.discount_percent = value; }
+  if (b.ruc && !/^\d{11}$/.test(b.ruc)) fail(422, "ValidationError", "El RUC debe tener 11 dígitos.");
+  if (b.email && b.email !== profile.email) { const { error } = await admin.auth.admin.updateUserById(profile.id, { email: b.email, email_confirm: true }); if (error) fail(422, "CustomerError", "No se pudo actualizar el correo."); patch.email = b.email; }
+  if (!Object.keys(patch).length) return c.json(await customerSummary(profile));
+  const { data, error } = await admin.from("profiles").update(patch).eq("id", profile.id).select("*").single(); if (error) fail(422, "CustomerError", "No se pudo actualizar el cliente."); return c.json(await customerSummary(data));
+});
+
+app.get("/admin/customers/:id", async (c) => { await auth(c); const profile = await requireCustomer(c.req.param("id")); const [services, invoices, payments, tickets, activity] = await Promise.all([admin.from("services").select("*").eq("user_id", profile.id).order("created_at", { ascending: false }), admin.from("invoices").select("*").eq("user_id", profile.id).order("created_at", { ascending: false }), admin.from("payments").select("*").eq("user_id", profile.id).order("created_at", { ascending: false }), admin.from("tickets").select("*").eq("user_id", profile.id).order("created_at", { ascending: false }), admin.from("audit_logs").select("*").eq("resource_id", profile.id).order("created_at", { ascending: false })]); if ([services, invoices, payments, tickets, activity].some((x) => x.error)) fail(500, "DatabaseError", "No se pudo cargar el detalle del cliente."); return c.json({ profile: await customerSummary(profile), services: toCamel(services.data ?? []), invoices: toCamel(invoices.data ?? []), payments: toCamel(payments.data ?? []), tickets: toCamel(tickets.data ?? []), activity: toCamel(activity.data ?? []) }); });
+
+app.patch("/admin/customers/:id/status", async (c) => { await auth(c); const profile = await requireCustomer(c.req.param("id")); const b = await body(c); if (!["ACTIVE", "SUSPENDED"].includes(b.status)) fail(422, "ValidationError", "El estado debe ser ACTIVE o SUSPENDED."); const { data, error } = await admin.from("profiles").update({ status: b.status, updated_at: new Date().toISOString() }).eq("id", profile.id).select("*").single(); if (error) fail(422, "CustomerError", "No se pudo actualizar el estado."); await admin.from("audit_logs").insert({ actor_id: c.get("user").id, action: "CUSTOMER_STATUS_CHANGED", resource_type: "profile", resource_id: profile.id, old_data: { status: profile.status }, new_data: { status: b.status, reason: b.reason ?? null } }); return c.json(await customerSummary(data)); });
+
+app.post("/admin/customers/:id/discount", async (c) => { await auth(c); const profile = await requireCustomer(c.req.param("id")); const b = await body(c); const value = Number(b.discountPercent); if (!Number.isFinite(value) || value < 0 || value > 100) fail(422, "ValidationError", "discountPercent debe estar entre 0 y 100."); const { data, error } = await admin.from("profiles").update({ discount_percent: value, updated_at: new Date().toISOString() }).eq("id", profile.id).select("*").single(); if (error) fail(422, "CustomerError", "No se pudo actualizar el descuento."); await admin.from("audit_logs").insert({ actor_id: c.get("user").id, action: "CUSTOMER_DISCOUNT_CHANGED", resource_type: "profile", resource_id: profile.id, old_data: { discountPercent: profile.discount_percent ?? 0 }, new_data: { discountPercent: value, reason: b.reason ?? null } }); return c.json(await customerSummary(data)); });
 
 // Remaining mutations require their corresponding transactional RPC/provider integration.
 app.all("*", (c) => fail(501, "NotImplemented", "Esta operación requiere configurar su integración transaccional antes de habilitarse."));

@@ -10,6 +10,10 @@ alter table public.tickets
   add column if not exists related_entity_label text,
   add column if not exists first_response_minutes integer;
 
+alter table public.profiles
+  add column if not exists discount_percent numeric(5,2) not null default 0
+    check (discount_percent >= 0 and discount_percent <= 100);
+
 update public.tickets
 set code = 'TCK-' || upper(substr(replace(id::text, '-', ''), 1, 8))
 where code is null;
