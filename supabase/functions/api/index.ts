@@ -127,7 +127,7 @@ app.get("/admin/products", async (c) => { await auth(c); let q = admin.from("pro
 app.post("/admin/products", async (c) => { await auth(c); const b = await body(c); if (typeof b.name !== "string" || !b.name.trim() || typeof b.category !== "string" || !b.category.trim()) fail(422, "ValidationError", "name y category son obligatorios."); const price = Number(b.price ?? 0); if (!Number.isFinite(price) || price < 0) fail(422, "ValidationError", "price debe ser un número no negativo."); const billingCycle = normalizeBillingCycle(b.billingCycle); const metadata = { promoPrice: b.promoPrice ?? null, billingCycle, renewalCycle: b.renewalCycle ?? null, features: Array.isArray(b.features) ? b.features : [], limitsSummary: b.limitsSummary ?? null, providerName: b.providerName ?? null, conditions: b.conditions ?? null, requiresDomain: Boolean(b.requiresDomain ?? false), automationType: b.automationType ?? null }; const { data, error } = await admin.from("products").insert({ name: b.name.trim(), category: normalizeCategory(b.category), description: b.description ?? "", price, currency: b.currency || "PEN", billing_cycles: [billingCycle], active: b.status !== "INACTIVE" && b.available !== false, metadata }).select("*").single(); if (error) fail(422, "ProductError", "No se pudo crear el producto."); return c.json(productDto(data), 201); });
 app.put("/admin/products/:id", async (c) => { await auth(c); const b = await body(c); const patch: Record<string, unknown> = {}; if ("name" in b) patch.name = b.name; if ("category" in b) patch.category = normalizeCategory(b.category); if ("description" in b) patch.description = b.description ?? ""; if ("price" in b) { const price = Number(b.price); if (!Number.isFinite(price) || price < 0) fail(422, "ValidationError", "price debe ser un número no negativo."); patch.price = price; } if ("currency" in b) patch.currency = b.currency || "PEN"; if ("status" in b || "available" in b) patch.active = b.status ? b.status !== "INACTIVE" : Boolean(b.available); const metadata = { promoPrice: b.promoPrice ?? null, billingCycle: normalizeBillingCycle(b.billingCycle), renewalCycle: b.renewalCycle ?? null, features: Array.isArray(b.features) ? b.features : [], limitsSummary: b.limitsSummary ?? null, providerName: b.providerName ?? null, conditions: b.conditions ?? null, requiresDomain: Boolean(b.requiresDomain ?? false), automationType: b.automationType ?? null }; patch.billing_cycles = [metadata.billingCycle]; patch.metadata = metadata; const { data, error } = await admin.from("products").update(patch).eq("id", c.req.param("id")).select("*").maybeSingle(); if (error || !data) fail(404, "NotFound", "No se encontró el producto."); return c.json(productDto(data)); });
 app.get("/domains/availability", async (c) => { const domain = c.req.query("domain"); if (!domain) fail(400, "BadRequest", "Indica el dominio que deseas consultar."); return c.json({ domain, available: null, checkedWithRegistrar: false, currency: "PEN", message: "No hay un registrador configurado para consultar disponibilidad." }); });
-app.get("/billing/payment-methods", async (c) => { const { data, error } = await admin.from("payment_methods").select("code,display_name,account_holder,destination_number,cci,bank_name,instructions,manual_verification,enabled").eq("enabled", true); if (error) fail(500, "DatabaseError", "No se pudieron cargar los métodos de pago."); return c.json((data ?? []).map((row: any) => ({ code: String(row.code), displayName: String(row.display_name ?? row.code), accountHolder: row.account_holder ?? null, destinationNumber: row.destination_number ?? null, cci: row.cci ?? null, bankName: row.bank_name ?? null, instructions: row.instructions ?? null, manualVerification: Boolean(row.manual_verification), enabled: Boolean(row.enabled) }))); });
+app.get("/billing/payment-methods", async (c) => { const { data, error } = await admin.from("payment_methods").select("code,display_name,account_holder,destination_number,cci,bank_name,instructions,enabled").eq("enabled", true); if (error) fail(500, "DatabaseError", "No se pudieron cargar los métodos de pago."); return c.json((data ?? []).map(paymentMethodDto)); });
 const ticketStatuses = ["OPEN", "IN_PROGRESS", "ANSWERED", "AWAITING_CLIENT", "AWAITING_SUPPORT", "CLOSED"];
 const ticketPriorities = ["LOW", "MEDIUM", "HIGH", "URGENT"];
 const ticketCategories = ["Soporte técnico", "Facturación", "Dominios y DNS", "VPS", "Ventas"];
@@ -182,6 +182,19 @@ async function messageDto(row: any) {
   const { data: author } = await admin.from("profiles").select("full_name,role").eq("id", row.user_id).maybeSingle();
   const { data: attachments } = await admin.from("ticket_attachments").select("*").eq("message_id", row.id).order("created_at", { ascending: true });
   return { id: row.id, authorName: author?.full_name ?? "Usuario", authorRole: author?.role ?? "CLIENT", body: row.message, createdAt: row.created_at, attachments: await Promise.all((attachments ?? []).map(attachmentDto)) };
+}
+
+function paymentMethodDto(row: any) {
+  return {
+    code: String(row.code),
+    displayName: String(row.display_name ?? row.code),
+    accountHolder: row.account_holder ?? null,
+    destinationNumber: row.destination_number ?? null,
+    bankName: row.bank_name ?? null,
+    cci: row.cci ?? null,
+    instructions: row.instructions ?? null,
+    enabled: Boolean(row.enabled),
+  };
 }
 
 async function paymentDto(row: any, methodLabel?: string | null) {
@@ -358,7 +371,7 @@ async function settingsDto() {
     defaultGracePeriodDays: Number(settingValue(rows ?? [], "defaultGracePeriodDays", 7) ?? 7),
     suspensionPolicyText: String(settingValue(rows ?? [], "suspensionPolicyText", "") || ""),
     allowPartialPayments: Boolean(settingValue(rows ?? [], "allowPartialPayments", false)),
-    paymentMethods: toCamel(paymentMethods ?? []),
+    paymentMethods: (paymentMethods ?? []).map(paymentMethodDto),
     emailTemplatesCount: Number(settingValue(rows ?? [], "emailTemplatesCount", 0) ?? 0),
     whatsappBusinessEnabled: Boolean(settingValue(rows ?? [], "whatsappBusinessEnabled", false)),
     fcmConfiguredOnServer: Boolean(settingValue(rows ?? [], "fcmConfiguredOnServer", false)),
