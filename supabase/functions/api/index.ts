@@ -201,7 +201,7 @@ function serviceDto(row: any) {
     category,
     status,
     billingCycle,
-    renewalPrice: Number(row.renewal_price ?? row.renewalPrice ?? product.price ?? 0),
+    renewalPrice: numberOrFallback(row.renewal_price ?? row.renewalPrice ?? product.price, 0),
     currency: String(row.currency || product.currency || "PEN"),
     contractedAt: isoOrFallback(row.contracted_at, row.created_at),
     nextDueDate: isoOrFallback(row.next_due_date, row.created_at),
@@ -224,7 +224,7 @@ function productDto(row: any) {
   const available = row.available ?? row.active ?? true;
   return {
     id: String(row.id ?? crypto.randomUUID()), name: String(row.name ?? ""), category,
-    description: String(row.description ?? ""), price: Number(row.price ?? 0), promoPrice: metadata.promoPrice == null ? null : Number(metadata.promoPrice),
+    description: String(row.description ?? ""), price: numberOrFallback(row.price, 0), promoPrice: metadata.promoPrice == null ? null : numberOrFallback(metadata.promoPrice, 0),
     currency: String(row.currency || "PEN"), billingCycle, renewalCycle: metadata.renewalCycle ?? null,
     features: Array.isArray(metadata.features) ? metadata.features : [], limitsSummary: metadata.limitsSummary ?? null, providerName: metadata.providerName ?? null,
     conditions: metadata.conditions ?? null, requiresDomain: Boolean(metadata.requiresDomain ?? false), available: Boolean(available),
@@ -241,6 +241,10 @@ function normalizeCategory(value: unknown) {
   const category = String(value || "GENERAL").trim().toUpperCase();
   return category === "HOSTING" ? "SHARED_HOSTING" : category || "GENERAL";
 }
+function numberOrFallback(value: unknown, fallback: number) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : fallback;
+}
 async function domainDto(row: any) {
   const { data: dnsRecords, error } = await admin.from("dns_records").select("*").eq("domain_id", row.id).order("created_at", { ascending: true });
   if (error) fail(500, "DatabaseError", "No se pudieron cargar los registros DNS.");
@@ -250,7 +254,7 @@ async function domainDto(row: any) {
     id: String(row.id ?? crypto.randomUUID()), name: String(row.name ?? row.domain_name ?? row.domain ?? ""),
     status: String(row.status || "ACTIVE"), registeredAt: isoOrFallback(row.registered_at, row.created_at),
     expiresAt: isoOrFallback(row.expires_at, row.next_due_date ?? row.created_at), transferLocked: Boolean(row.transfer_locked ?? true),
-    autoRenewEnabled: Boolean(row.auto_renew_enabled ?? row.auto_renew ?? false), renewalPrice: Number(row.renewal_price ?? 0),
+    autoRenewEnabled: Boolean(row.auto_renew_enabled ?? row.auto_renew ?? false), renewalPrice: numberOrFallback(row.renewal_price, 0),
     currency: String(row.currency || "PEN"), nameservers, dnsRecords: dnsRecords ?? [], registrarConnected,
     canManageDns: registrarConnected && Boolean(row.can_manage_dns ?? row.dns_managed ?? false), canRenew: registrarConnected && Boolean(row.can_renew ?? true),
     canToggleLock: registrarConnected && Boolean(row.can_toggle_lock ?? true), canTransfer: registrarConnected && Boolean(row.can_transfer ?? true),
