@@ -209,7 +209,7 @@ async function paymentDto(row: any, methodLabel?: string | null) {
 
 async function invoiceDto(row: any) {
   const [{ data: items, error: itemsError }, { data: payments, error: paymentsError }, { data: customer }] = await Promise.all([
-    admin.from("invoice_items").select("id,description,quantity,unit_price,total,service_id").eq("invoice_id", row.id).order("created_at", { ascending: true }),
+    admin.from("invoice_items").select("id,description,quantity,unit_price,total,service_id").eq("invoice_id", row.id).order("id", { ascending: true }),
     admin.from("payments").select("*").eq("invoice_id", row.id).order("created_at", { ascending: false }),
     admin.from("profiles").select("full_name,ruc").eq("id", row.user_id).maybeSingle(),
   ]);
