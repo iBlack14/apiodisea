@@ -224,6 +224,31 @@ function invoiceNumberFor(row: { id: string; invoice_number?: string | null }): 
   return row.invoice_number?.trim() ? row.invoice_number : `FAC-${row.id}`;
 }
 
+function invoiceSummaryDto(row: any) {
+  const issueDate = isoOrFallback(row.issue_date, row.created_at);
+  const total = numberOrFallback(row.total, 0);
+  const paidAmount = numberOrFallback(row.paid_amount, 0);
+  return {
+    id: String(row.id),
+    number: invoiceNumberFor(row),
+    issueDate,
+    dueDate: isoOrFallback(row.due_date, issueDate),
+    total,
+    paidAmount,
+    balanceDue: numberOrFallback(row.balance_due, Math.max(total - paidAmount, 0)),
+    currency: textOrFallback(row.currency, "PEN"),
+    status: textOrFallback(row.status, "PENDING"),
+  };
+}
+
+async function paymentMethodLabels(payments: { method_code?: string | null }[]) {
+  const methods = [...new Set(payments.map((payment) => payment.method_code).filter((code): code is string => Boolean(code?.trim())))];
+  if (!methods.length) return new Map<string, string>();
+  const { data, error } = await admin.from("payment_methods").select("code,display_name").in("code", methods);
+  if (error) console.error("payment_methods_query_error", error);
+  return new Map<string, string>((data ?? []).map((method) => [method.code, method.display_name]));
+}
+
 async function invoiceDto(row: any) {
   const [{ data: items, error: itemsError }, { data: payments, error: paymentsError }, { data: customer }] = await Promise.all([
     admin.from("invoice_items").select("id,description,quantity,unit_price,total,service_id").eq("invoice_id", row.id).order("id", { ascending: true }),
@@ -234,22 +259,12 @@ async function invoiceDto(row: any) {
     console.error("invoice_detail_query_error", { invoiceId: row.id, itemsError, paymentsError });
     fail(500, "DatabaseError", "No se pudo cargar el detalle de la factura.");
   }
-  const methods = [...new Set((payments ?? []).map((payment: any) => payment.method_code).filter(Boolean))];
-  const { data: methodRows, error: methodsError } = methods.length ? await admin.from("payment_methods").select("code,display_name").in("code", methods) : { data: [], error: null };
-  if (methodsError) console.error("invoice_payment_methods_query_error", { invoiceId: row.id, methodsError });
-  const labels = new Map((methodRows ?? []).map((method: any) => [method.code, method.display_name]));
+  const labels = await paymentMethodLabels(payments ?? []);
   return {
-    id: String(row.id),
-    number: invoiceNumberFor(row),
-    issueDate: isoOrFallback(row.issue_date, row.created_at),
-    dueDate: isoOrFallback(row.due_date, row.created_at),
+    ...invoiceSummaryDto(row),
     subtotal: numberOrFallback(row.subtotal, 0),
     taxAmount: numberOrFallback(row.tax_amount, 0),
     taxRatePercent: numberOrFallback(row.tax_rate_percent, 18),
-    total: numberOrFallback(row.total, 0),
-    paidAmount: numberOrFallback(row.paid_amount, 0),
-    balanceDue: numberOrFallback(row.balance_due, Math.max(numberOrFallback(row.total, 0) - numberOrFallback(row.paid_amount, 0), 0)),
-    currency: String(row.currency || "PEN"),
     status: ["PENDING", "IN_REVIEW", "PAID", "PARTIAL", "OVERDUE", "CANCELLED"].includes(String(row.status)) ? String(row.status) : "CANCELLED",
     allowPartialPayment: Boolean(row.allow_partial_payment ?? false),
     customerName: customer?.full_name ?? null,
@@ -261,27 +276,33 @@ async function invoiceDto(row: any) {
 }
 
 function isoOrFallback(value: unknown, fallback: unknown) {
-  const candidate = value ?? fallback;
-  if (!candidate) return new Date().toISOString();
-  const text = String(candidate);
-  if (Number.isNaN(Date.parse(text))) return new Date().toISOString();
-  return /^\d{4}-\d{2}-\d{2}$/.test(text) ? `${text}T00:00:00.000Z` : new Date(text).toISOString();
+  for (const candidate of [value, fallback]) {
+    if (typeof candidate !== "string" || !candidate.trim()) continue;
+    const timestamp = Date.parse(candidate);
+    if (!Number.isFinite(timestamp)) continue;
+    return /^\d{4}-\d{2}-\d{2}$/.test(candidate) ? `${candidate}T00:00:00.000Z` : new Date(timestamp).toISOString();
+  }
+  return new Date().toISOString();
+}
+
+function textOrFallback(value: unknown, fallback = ""): string {
+  return typeof value === "string" && value.trim() ? value : fallback;
 }
 
 function serviceDto(row: any) {
   const product = row.product ?? {};
-  const status = String(row.status || "PENDING");
-  const category = normalizeCategory(row.category || product.category);
+  const status = textOrFallback(row.status, "PENDING_ACTIVATION");
+  const category = normalizeCategory(textOrFallback(row.category, product.category));
   const billingCycle = normalizeBillingCycle(row.billing_cycle || row.billingCycle || "MONTHLY");
   const autoRenewEnabled = Boolean(row.auto_renew ?? row.autoRenewEnabled ?? false);
   const active = !["CANCELLED", "EXPIRED"].includes(status);
   return {
     id: String(row.id ?? crypto.randomUUID()),
-    name: String(row.name || product.name || "Servicio"),
+    name: textOrFallback(row.name, textOrFallback(product.name, "Servicio")),
     category,
     status,
     billingCycle,
-    renewalPrice: numberOrFallback(row.renewal_price ?? row.renewalPrice ?? product.price, 0),
+    renewalPrice: numberOrFallback(row.renewal_price ?? row.renewalPrice, numberOrFallback(product.price, 0)),
     currency: String(row.currency || product.currency || "PEN"),
     contractedAt: isoOrFallback(row.contracted_at, row.created_at),
     nextDueDate: isoOrFallback(row.next_due_date, row.created_at),
@@ -322,6 +343,7 @@ function normalizeCategory(value: unknown) {
   return category === "HOSTING" ? "SHARED_HOSTING" : category || "GENERAL";
 }
 function numberOrFallback(value: unknown, fallback: number) {
+  if (value == null || (typeof value === "string" && !value.trim())) return fallback;
   const number = Number(value);
   return Number.isFinite(number) ? number : fallback;
 }
@@ -435,9 +457,9 @@ async function customerSummary(profile: any) {
   ]);
   if (services.error || invoices.error) fail(500, "DatabaseError", "No se pudo calcular el resumen del cliente.");
   return {
-    id: profile.id,
-    fullName: profile.full_name ?? "",
-    email: profile.email ?? "",
+    id: String(profile.id),
+    fullName: textOrFallback(profile.full_name, textOrFallback(profile.email, "Cliente")),
+    email: textOrFallback(profile.email),
     phone: profile.phone ?? null,
     companyName: profile.company_name ?? null,
     ruc: profile.ruc ?? null,
@@ -506,13 +528,46 @@ app.get("/admin/customers/:id", async (c) => {
     admin.from("audit_logs").select("*").eq("resource_id", profile.id).order("created_at", { ascending: false }),
   ]);
   if ([services, invoices, payments, tickets, activity].some((x) => x.error)) fail(500, "DatabaseError", "No se pudo cargar el detalle del cliente.");
+  const paymentRows = payments.data ?? [];
+  const [summary, methodLabels] = await Promise.all([customerSummary(profile), paymentMethodLabels(paymentRows)]);
   return c.json({
-    profile: await customerSummary(profile),
+    profile: summary,
     services: (services.data ?? []).map(serviceDto),
-    invoices: (invoices.data ?? []).map((invoice) => ({ ...toCamel(invoice), number: invoiceNumberFor(invoice) })),
-    payments: toCamel(payments.data ?? []),
-    tickets: toCamel(tickets.data ?? []),
-    activity: toCamel(activity.data ?? []),
+    invoices: (invoices.data ?? []).map((invoice) => ({ ...toCamel(invoice), ...invoiceSummaryDto(invoice) })),
+    payments: paymentRows.map((payment) => {
+      const methodCode = textOrFallback(payment.method_code, "UNKNOWN");
+      return {
+        ...toCamel(payment),
+        id: String(payment.id),
+        invoiceId: textOrFallback(payment.invoice_id),
+        methodCode,
+        methodLabel: textOrFallback(methodLabels.get(methodCode), textOrFallback(payment.method_code, "Método no registrado")),
+        amount: numberOrFallback(payment.amount, 0),
+        status: textOrFallback(payment.status, "IN_REVIEW"),
+        submittedAt: isoOrFallback(payment.submitted_at, payment.created_at),
+      };
+    }),
+    tickets: (tickets.data ?? []).map((ticket) => {
+      const id = String(ticket.id);
+      const createdAt = isoOrFallback(ticket.created_at, ticket.updated_at);
+      return {
+        ...toCamel(ticket),
+        id,
+        code: textOrFallback(ticket.code, `TCK-${id.replaceAll("-", "").slice(0, 8).toUpperCase()}`),
+        subject: textOrFallback(ticket.subject, "Sin asunto"),
+        category: textOrFallback(ticket.category, "Soporte técnico"),
+        priority: textOrFallback(ticket.priority, "MEDIUM"),
+        status: textOrFallback(ticket.status, "OPEN"),
+        createdAt,
+        updatedAt: isoOrFallback(ticket.updated_at, createdAt),
+      };
+    }),
+    activity: (activity.data ?? []).map((event) => ({
+      ...toCamel(event),
+      id: String(event.id),
+      action: textOrFallback(event.action, "UNKNOWN"),
+      timestamp: isoOrFallback(event.timestamp, event.created_at),
+    })),
   });
 });
 
