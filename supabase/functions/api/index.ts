@@ -220,6 +220,10 @@ async function paymentDto(row: any, methodLabel?: string | null) {
   };
 }
 
+function invoiceNumberFor(row: { id: string; invoice_number?: string | null }): string {
+  return row.invoice_number?.trim() ? row.invoice_number : `FAC-${row.id}`;
+}
+
 async function invoiceDto(row: any) {
   const [{ data: items, error: itemsError }, { data: payments, error: paymentsError }, { data: customer }] = await Promise.all([
     admin.from("invoice_items").select("id,description,quantity,unit_price,total,service_id").eq("invoice_id", row.id).order("id", { ascending: true }),
@@ -236,7 +240,7 @@ async function invoiceDto(row: any) {
   const labels = new Map((methodRows ?? []).map((method: any) => [method.code, method.display_name]));
   return {
     id: String(row.id),
-    number: String(row.invoice_number ?? ""),
+    number: invoiceNumberFor(row),
     issueDate: isoOrFallback(row.issue_date, row.created_at),
     dueDate: isoOrFallback(row.due_date, row.created_at),
     subtotal: numberOrFallback(row.subtotal, 0),
@@ -491,7 +495,26 @@ app.put("/admin/customers/:id", async (c) => {
   const { data, error } = await admin.from("profiles").update(patch).eq("id", profile.id).select("*").single(); if (error) fail(422, "CustomerError", "No se pudo actualizar el cliente."); return c.json(await customerSummary(data));
 });
 
-app.get("/admin/customers/:id", async (c) => { await auth(c); const profile = await requireCustomer(c.req.param("id")); const [services, invoices, payments, tickets, activity] = await Promise.all([admin.from("services").select("*,product:products(name,category,price,currency,active)").eq("user_id", profile.id).order("created_at", { ascending: false }), admin.from("invoices").select("*").eq("user_id", profile.id).order("created_at", { ascending: false }), admin.from("payments").select("*").eq("user_id", profile.id).order("created_at", { ascending: false }), admin.from("tickets").select("*").eq("user_id", profile.id).order("created_at", { ascending: false }), admin.from("audit_logs").select("*").eq("resource_id", profile.id).order("created_at", { ascending: false })]); if ([services, invoices, payments, tickets, activity].some((x) => x.error)) fail(500, "DatabaseError", "No se pudo cargar el detalle del cliente."); return c.json({ profile: await customerSummary(profile), services: (services.data ?? []).map(serviceDto), invoices: toCamel(invoices.data ?? []), payments: toCamel(payments.data ?? []), tickets: toCamel(tickets.data ?? []), activity: toCamel(activity.data ?? []) }); });
+app.get("/admin/customers/:id", async (c) => {
+  await auth(c);
+  const profile = await requireCustomer(c.req.param("id"));
+  const [services, invoices, payments, tickets, activity] = await Promise.all([
+    admin.from("services").select("*,product:products(name,category,price,currency,active)").eq("user_id", profile.id).order("created_at", { ascending: false }),
+    admin.from("invoices").select("*").eq("user_id", profile.id).order("created_at", { ascending: false }),
+    admin.from("payments").select("*").eq("user_id", profile.id).order("created_at", { ascending: false }),
+    admin.from("tickets").select("*").eq("user_id", profile.id).order("created_at", { ascending: false }),
+    admin.from("audit_logs").select("*").eq("resource_id", profile.id).order("created_at", { ascending: false }),
+  ]);
+  if ([services, invoices, payments, tickets, activity].some((x) => x.error)) fail(500, "DatabaseError", "No se pudo cargar el detalle del cliente.");
+  return c.json({
+    profile: await customerSummary(profile),
+    services: (services.data ?? []).map(serviceDto),
+    invoices: (invoices.data ?? []).map((invoice) => ({ ...toCamel(invoice), number: invoiceNumberFor(invoice) })),
+    payments: toCamel(payments.data ?? []),
+    tickets: toCamel(tickets.data ?? []),
+    activity: toCamel(activity.data ?? []),
+  });
+});
 
 app.patch("/admin/customers/:id/status", async (c) => { await auth(c); const profile = await requireCustomer(c.req.param("id")); const b = await body(c); if (!["ACTIVE", "SUSPENDED"].includes(b.status)) fail(422, "ValidationError", "El estado debe ser ACTIVE o SUSPENDED."); const { data, error } = await admin.from("profiles").update({ status: b.status, updated_at: new Date().toISOString() }).eq("id", profile.id).select("*").single(); if (error) fail(422, "CustomerError", "No se pudo actualizar el estado."); await admin.from("audit_logs").insert({ actor_id: c.get("user").id, action: "CUSTOMER_STATUS_CHANGED", resource_type: "profile", resource_id: profile.id, old_data: { status: profile.status }, new_data: { status: b.status, reason: b.reason ?? null } }); return c.json(await customerSummary(data)); });
 
